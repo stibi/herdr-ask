@@ -7,11 +7,13 @@ the current herdr session, and Enter takes you to the pane you pick.
 
 ## Setup
 
-Needs `python3`, `fzf` and a logged-in `claude`.
+Needs `python3`, `fzf` and a logged-in [Claude Code](https://claude.com/claude-code).
 
 ```bash
-herdr plugin link ~/dev/moje/herdr-ask
+herdr plugin install stibi/herdr-ask
 ```
+
+Then bind a key in `~/.config/herdr/config.toml`:
 
 ```toml
 [[keys.command]]
@@ -21,7 +23,7 @@ command = "stibi.ask.open"
 description = "find a conversation"
 ```
 
-Then run `herdr server reload-config`.
+and run `herdr server reload-config`.
 
 From a shell, `python3 ask.py "vault backups to r2"` prints the matches as JSON.
 
@@ -34,6 +36,24 @@ From a shell, `python3 ask.py "vault backups to r2"` prints the matches as JSON.
 3. `claude -p` gets the list of conversations and searches those files. It has only
    Read, Grep and Glob, confined to that directory.
 
-It covers Claude Code agents of the current herdr session only.
+## Limits
+
+- It finds Claude Code agents only, and only those open in the current herdr session.
+- Tested on Linux with herdr 0.9.5, Claude Code 2.1.358, fzf 0.60 and Python 3.13.
+  macOS is untested, so the manifest does not list it.
+
+## Privacy
+
+- Your question, the list of open conversations (titles, directories, some of your
+  prompts) and the excerpts Claude reads are sent to Anthropic through your own
+  Claude Code login. Each search counts towards your usage.
+- The extracted conversation text stays in the plugin state directory, readable only
+  by you. Files of closed conversations are removed on the next search.
+
+## Options
 
 `HERDR_ASK_MODEL` or `--model` overrides the default model (`haiku`).
+
+## License
+
+MIT

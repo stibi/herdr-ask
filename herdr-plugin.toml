@@ -3,7 +3,7 @@ name = "Ask"
 version = "0.1.0"
 min_herdr_version = "0.9.0"
 description = "Describe what you were working on and let an agent find the right pane"
-platforms = ["linux", "macos"]
+platforms = ["linux"]
 
 [[panes]]
 id = "ask"
