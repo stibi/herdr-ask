@@ -11,11 +11,13 @@ import datetime
 import hashlib
 import json
 import os
+import queue
 import re
 import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
 
@@ -25,6 +27,9 @@ TIMEOUT_SECONDS = 60
 # Bump when the digest format changes, so cached digests are rebuilt.
 DIGEST_VERSION = 2
 MAX_MESSAGE_CHARS = 4000
+
+BOLD, DIM, RESET = "\033[1m", "\033[90m", "\033[0m"
+CYAN, GREEN = "\033[36m", "\033[32m"
 
 SYSTEM_PROMPT = """\
 You locate one of the user's running coding-agent conversations from a vague \
@@ -177,16 +182,19 @@ def cached_digest(name, transcript, cache):
     return summary
 
 
-def build_digests(agents, cache):
+def build_digests(agents, cache, progress):
     # Claude searches "text" only; "meta" would just add duplicate hits.
     folders = [cache / "text", cache / "meta"]
     for folder in folders:
         folder.mkdir(parents=True, exist_ok=True, mode=0o700)
     workers = min(4, os.cpu_count() or 1)
     with concurrent.futures.ProcessPoolExecutor(workers) as pool:
-        jobs = [pool.submit(cached_digest, a["id"], a["transcript"], cache) for a in agents]
-        for agent, job in zip(agents, jobs):
+        jobs = {pool.submit(cached_digest, a["id"], a["transcript"], cache): a for a in agents}
+        for done, job in enumerate(concurrent.futures.as_completed(jobs), 1):
+            agent = jobs[job]
             agent.update({k: v for k, v in job.result().items() if v or k not in agent})
+            progress.log(f"{DIM}read{RESET}  {printable(one_line(agent['title'], 90))}")
+            progress.update(f"Reading conversations {done}/{len(jobs)}", done / len(jobs))
 
     # Only conversations that are still open may turn up in the search.
     keep = {a["id"] for a in agents}
@@ -251,7 +259,7 @@ def find_claude():
     return claude
 
 
-def search(question, agents, cache, model):
+def search(question, agents, cache, model, progress):
     """Ask Claude for matches. It can only read the digests."""
     tools = "Read,Grep,Glob"
     command = [
@@ -261,32 +269,33 @@ def search(question, agents, cache, model):
         "--restricted", "--strict-mcp-config", "--disable-slash-commands",
         "--no-session-persistence",
         "--tools", tools, "--allowedTools", tools,
-        "--output-format", "json",
+        "--output-format", "stream-json", "--verbose",
         "--json-schema", json.dumps(answer_schema(agents)),
     ]  # fmt: skip
-    # The prompt goes through a file: Popen.communicate() drops the unwritten rest
-    # of a large input when it is called again after a timeout.
-    with tempfile.TemporaryFile("w+", encoding="utf-8") as prompt:
+    by_id = {a["id"]: a for a in agents}
+    # Files instead of pipes for the prompt and stderr: neither can block the other.
+    with (
+        tempfile.TemporaryFile("w+", encoding="utf-8") as prompt,
+        tempfile.TemporaryFile("w+", encoding="utf-8") as errors,
+    ):
         prompt.write(build_prompt(question, agents))
         prompt.seek(0)
         process = subprocess.Popen(
             command, cwd=cache / "text", text=True,
-            stdin=prompt, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            stdin=prompt, stdout=subprocess.PIPE, stderr=errors,
         )  # fmt: skip
         try:
-            out, err = wait_with_spinner(process, len(agents))
+            reply = follow(process, by_id, progress)
         finally:
             if process.poll() is None:
                 process.kill()
-                process.wait()
-    try:
-        reply = json.loads(out)
-    except ValueError:
-        raise AskError(f"claude failed: {(err or out).strip()[-500:]}") from None
+            process.wait()
+        if reply is None:
+            errors.seek(0)
+            raise AskError(f"claude failed: {errors.read().strip()[-500:] or 'no answer'}")
     if reply.get("is_error") or "structured_output" not in reply:
         raise AskError(f"claude failed: {reply.get('result') or reply.get('subtype')}")
 
-    by_id = {a["id"]: a for a in agents}
     matches = []
     for match in reply["structured_output"]["matches"]:
         agent = by_id.pop(match["id"], None)
@@ -295,23 +304,127 @@ def search(question, agents, cache, model):
     return matches
 
 
-def wait_with_spinner(process, count):
+def follow(process, by_id, progress):
+    """Show Claude's search steps as they stream in; return its final record."""
+    lines = queue.Queue()
+
+    def read():
+        for line in process.stdout:
+            lines.put(line)
+        lines.put(None)
+
+    threading.Thread(target=read, daemon=True).start()
     started = time.monotonic()
+    seen = set()
     while True:
         elapsed = time.monotonic() - started
         if elapsed > TIMEOUT_SECONDS:
             raise AskError(f"no answer after {TIMEOUT_SECONDS} seconds")
-        status(f"Searching {count} conversations… {elapsed:.0f}s  (ctrl-c to cancel)")
+        progress.update(f"Claude is searching {len(by_id)} conversations  {elapsed:.0f}s")
         try:
-            return process.communicate(timeout=0.5)
-        except subprocess.TimeoutExpired:
+            line = lines.get(timeout=0.05)
+        except queue.Empty:
             continue
+        if line is None:
+            return None
+        try:
+            record = json.loads(line)
+        except ValueError:
+            continue
+        if record.get("type") == "result":
+            return record
+        for step in search_steps(record, by_id, seen):
+            progress.log(step)
 
 
-def status(text=""):
-    if sys.stderr.isatty():
-        sys.stderr.write(f"\r\033[K{text}")
+def search_steps(record, by_id, seen):
+    """Describe the tool calls and newly hit conversations of a stream record."""
+    if record.get("type") not in ("assistant", "user"):
+        return
+    content = (record.get("message") or {}).get("content")
+    for block in content if isinstance(content, list) else []:
+        if not isinstance(block, dict):
+            continue
+        text = ""
+        if block.get("type") == "tool_use":
+            call = block.get("input") or {}
+            if block.get("name") == "Grep":
+                pattern = printable(one_line(str(call.get("pattern", "")), 90))
+                yield f"{CYAN}grep{RESET}  {pattern}"
+            text = f"{call.get('path', '')} {call.get('file_path', '')}"
+        elif block.get("type") == "tool_result":
+            text = json.dumps(block.get("content"))
+        for name in re.findall(r"([\w-]+)\.txt", text):
+            if name in by_id and name not in seen:
+                seen.add(name)
+                yield f"{GREEN}hit{RESET}   {printable(one_line(by_id[name]['title'], 90))}"
+
+
+class Progress:
+    """A bar above a rolling log, redrawn in place. Silent without a terminal."""
+
+    LOG_LINES = 12
+    FRAME_SECONDS = 0.05
+
+    def __init__(self, question):
+        self.question = printable(one_line(question, 200))
+        self.recent = []
+        self.drawn_at = 0.0
+        self.height = 0
+        self.enabled = sys.stderr.isatty()
+
+    def __enter__(self):
+        if self.enabled:
+            # Hide the cursor, and cut long lines instead of wrapping them.
+            sys.stderr.write("\033[?25l\033[?7l")
+        return self
+
+    def __exit__(self, *_):
+        if self.enabled:
+            self.rewind()
+            sys.stderr.write("\033[J\033[?7h\033[?25h")
+            sys.stderr.flush()
+
+    def log(self, line):
+        self.recent.append(line)
+
+    def update(self, label, fraction=None):
+        """Draw a frame. Without a fraction the length is unknown and the bar sweeps."""
+        now = time.monotonic()
+        if not self.enabled or (now - self.drawn_at < self.FRAME_SECONDS and fraction != 1):
+            return
+        self.drawn_at = now
+        columns, rows = shutil.get_terminal_size()
+        width = max(10, min(columns - 4, 100))
+        self.recent = self.recent[-max(1, min(self.LOG_LINES, rows - 8)) :]
+        lines = [
+            "",
+            f"  {BOLD}{self.question}{RESET}",
+            "",
+            f"  {self.bar(width, fraction, now)}",
+            f"  {label}  {DIM}ctrl-c: cancel{RESET}",
+            "",
+            *(f"  {line}" for line in self.recent),
+        ]
+        self.rewind()
+        sys.stderr.write("\n".join(f"{line}\033[K" for line in lines) + "\033[J")
         sys.stderr.flush()
+        self.height = len(lines)
+
+    def rewind(self):
+        up = f"\033[{self.height - 1}A" if self.height > 1 else ""
+        sys.stderr.write(f"\r{up}")
+
+    @staticmethod
+    def bar(width, fraction, now):
+        if fraction is not None:
+            filled = round(width * fraction)
+            return f"{CYAN}{'━' * filled}{DIM}{'─' * (width - filled)}{RESET}"
+        block = width // 5
+        travel = width - block
+        position = int(now * 45) % (2 * travel)
+        start = min(position, 2 * travel - position)
+        return f"{DIM}{'─' * start}{RESET}{CYAN}{'━' * block}{RESET}{DIM}{'─' * (travel - start)}{RESET}"
 
 
 def fzf(lines, *options):
@@ -375,13 +488,13 @@ def cache_dir():
 
 
 def run_search(question, model):
-    status("Reading conversations…")
-    agents, skipped = live_agents()
-    if not agents:
-        raise AskError("no other Claude conversations are open in this herdr session")
-    cache = cache_dir()
-    build_digests(agents, cache)
-    return search(question, agents, cache, model), skipped
+    with Progress(question) as progress:
+        agents, skipped = live_agents()
+        if not agents:
+            raise AskError("no other Claude conversations are open in this herdr session")
+        cache = cache_dir()
+        build_digests(agents, cache, progress)
+        return search(question, agents, cache, model, progress), skipped
 
 
 def interactive(model):
@@ -394,7 +507,6 @@ def interactive(model):
             continue
         try:
             matches, skipped = run_search(question, model)
-            status()
             if not matches:
                 note = f" ({skipped} agents without a readable transcript were skipped)" if skipped else ""
                 message = f"Nothing matched{note}. Try describing it differently."
@@ -407,10 +519,8 @@ def interactive(model):
                 return
             message = "enter: search · esc: close"
         except KeyboardInterrupt:
-            status()
             message = "Search cancelled."
         except AskError as error:
-            status()
             message = one_line(str(error), 300)
 
 
@@ -425,13 +535,11 @@ def main():
             herdr("plugin", "pane", "open", "--plugin", "stibi.ask", "--entrypoint", "ask")
         elif args.question:
             matches, _ = run_search(" ".join(args.question), args.model)
-            status()
             keys = ("pane_id", "confidence", "title", "workspace", "cwd", "reason")
             print(json.dumps([{k: m[k] for k in keys} for m in matches], indent=2, ensure_ascii=False))
         else:
             interactive(args.model)
     except AskError as error:
-        status()
         sys.exit(f"herdr-ask: {error}")
 
 
